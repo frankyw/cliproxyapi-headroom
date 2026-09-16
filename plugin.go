@@ -16,12 +16,14 @@ import (
 	"time"
 )
 
-const version = "0.1.0"
+const version = "0.3.0"
 
-var repository = "https://github.com/OWNER/cliproxyapi-headroom"
-var author = "local"
+var repository = "https://github.com/frankyw/cliproxyapi-headroom"
+var author = "frankyw"
 
 type config struct {
+	ServiceURL  string  `yaml:"service_url"`
+	StatsPath   string  `yaml:"stats_path"`
 	Endpoint    string  `yaml:"endpoint"`
 	TokenEnv    string  `yaml:"token_env"`
 	TimeoutMS   int     `yaml:"timeout_ms"`
@@ -30,7 +32,9 @@ type config struct {
 }
 type runtimeConfig struct {
 	config
-	client *http.Client
+	client  *http.Client
+	stats   *statsStore
+	service *serviceCache
 }
 
 var settings atomic.Pointer[runtimeConfig]
@@ -60,9 +64,20 @@ func configure(raw []byte) error {
 	if cfg.TimeoutMS < 1 || cfg.TimeoutMS > 120000 || cfg.MinChars < 1 || cfg.TargetRatio <= 0 || cfg.TargetRatio >= 1 {
 		return errors.New("invalid timeout_ms, min_chars or target_ratio")
 	}
+	if cfg.ServiceURL != "" {
+		serviceURL, err := url.Parse(cfg.ServiceURL)
+		if err != nil || serviceURL.Host == "" || (serviceURL.Scheme != "http" && serviceURL.Scheme != "https") || serviceURL.User != nil {
+			return errors.New("service_url must be HTTP(S) without embedded credentials")
+		}
+		cfg.ServiceURL = strings.TrimRight(cfg.ServiceURL, "/")
+	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	settings.Store(&runtimeConfig{cfg, &http.Client{Timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}})
+	store, err := configureStats(cfg.StatsPath)
+	if err != nil {
+		return err
+	}
+	settings.Store(&runtimeConfig{cfg, &http.Client{Timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, store, &serviceCache{}})
 	return nil
 }
 func handleMethod(method string, raw []byte) ([]byte, error) {
@@ -72,10 +87,10 @@ func handleMethod(method string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		fields := []map[string]any{}
-		for _, f := range []struct{ name, kind, desc string }{{"endpoint", "string", "Headroom compression-only URL"}, {"token_env", "string", "Optional environment variable containing the Headroom token"}, {"timeout_ms", "integer", "Compression timeout; original request is used on failure"}, {"min_chars", "integer", "Minimum tool output characters to compress"}, {"target_ratio", "number", "Requested retained content ratio"}} {
+		for _, f := range []struct{ name, kind, desc string }{{"service_url", "string", "Optional Headroom service root for health and statistics; defaults to endpoint origin"}, {"stats_path", "string", "Persistent statistics file; empty means memory only"}, {"endpoint", "string", "Headroom compression-only URL"}, {"token_env", "string", "Optional environment variable containing the Headroom token"}, {"timeout_ms", "integer", "Compression timeout; original request is used on failure"}, {"min_chars", "integer", "Minimum tool output characters to compress"}, {"target_ratio", "number", "Requested retained content ratio"}} {
 			fields = append(fields, map[string]any{"Name": f.name, "Type": f.kind, "Description": f.desc})
 		}
-		return okEnvelope(map[string]any{"schema_version": 6, "metadata": map[string]any{"Name": "headroom", "Version": version, "Author": author, "GitHubRepository": repository, "ConfigFields": fields}, "capabilities": map[string]any{"request_interceptor": true}})
+		return okEnvelope(map[string]any{"schema_version": 6, "metadata": map[string]any{"Name": "headroom", "Version": version, "Author": author, "GitHubRepository": repository, "ConfigFields": fields}, "capabilities": map[string]any{"request_interceptor": true, "management_api": true}})
 	case "request.intercept_before":
 		var req interceptRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
@@ -87,7 +102,14 @@ func handleMethod(method string, raw []byte) ([]byte, error) {
 			body = nil
 		}
 		return okEnvelope(interceptResponse{Body: body})
-	case "request.intercept_after", "plugin.quiesce", "plugin.shutdown":
+	case "management.register":
+		return managementRegistration()
+	case "management.handle":
+		return managementHandle(raw)
+	case "plugin.quiesce", "plugin.shutdown":
+		flushStats()
+		return okEnvelope(struct{}{})
+	case "request.intercept_after":
 		return okEnvelope(struct{}{})
 	default:
 		return errorEnvelope("unknown_method", "unsupported method"), nil
@@ -180,7 +202,20 @@ func candidates(body map[string]any, min int) []candidate {
 	}
 	return out
 }
-func compressBody(req interceptRequest, cfg *runtimeConfig) ([]byte, error) {
+func compressBody(req interceptRequest, cfg *runtimeConfig) (output []byte, failure error) {
+	started := time.Now()
+	event := metricEvent{Model: req.Model, Status: "skipped"}
+	defer func() {
+		if cfg == nil || cfg.stats == nil {
+			return
+		}
+		event.LatencyMS = float64(time.Since(started).Microseconds()) / 1000
+		if failure != nil {
+			event.Status = "fallback"
+			event.Reason = failure.Error()
+		}
+		cfg.stats.record(event)
+	}()
 	if cfg == nil {
 		return nil, errors.New("configuration unavailable")
 	}
@@ -215,6 +250,8 @@ func compressBody(req interceptRequest, cfg *runtimeConfig) ([]byte, error) {
 		}
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
+	event.Attempt = true
+	event.Status = "unchanged"
 	res, err := cfg.client.Do(request)
 	if err != nil {
 		return nil, errors.New("Headroom unavailable or timed out")
@@ -244,6 +281,8 @@ func compressBody(req interceptRequest, cfg *runtimeConfig) ([]byte, error) {
 		return nil, errors.New("Headroom returned retrieval markers or changed message count")
 	}
 	changed := 0
+	allAccepted := true
+	var beforeBytes, afterBytes int64
 	for i, m := range result.Messages {
 		s, ok := m["content"].(string)
 		original := messages[i]
@@ -255,7 +294,13 @@ func compressBody(req interceptRequest, cfg *runtimeConfig) ([]byte, error) {
 		if !ok || !reflect.DeepEqual(copyM, original) || strings.TrimSpace(s) == "" || strings.Contains(s, "[headroom:") {
 			return nil, errors.New("Headroom changed tool structure or returned invalid content")
 		}
+		beforeBytes += int64(len(selected[i].text))
+		afterBytes += int64(len(selected[i].text))
+		if len(s) > len(selected[i].text) {
+			allAccepted = false
+		}
 		if len(s) < len(selected[i].text) {
+			afterBytes -= int64(len(selected[i].text) - len(s))
 			selected[i].apply(s)
 			changed++
 		}
@@ -268,5 +313,13 @@ func compressBody(req interceptRequest, cfg *runtimeConfig) ([]byte, error) {
 		return nil, err
 	}
 	fmt.Fprintf(os.Stderr, "headroom: compressed format=%s outputs=%d tokens_before=%d tokens_after=%d bytes_before=%d bytes_after=%d\n", req.SourceFormat, changed, result.Before, result.After, len(req.Body), len(compressed))
+	event.Status = "compressed"
+	event.BytesBefore = beforeBytes
+	event.BytesAfter = afterBytes
+	if allAccepted && result.Before > 0 && result.After >= 0 && result.After <= result.Before {
+		event.TokenKnown = true
+		event.TokensBefore = int64(result.Before)
+		event.TokensAfter = int64(result.After)
+	}
 	return compressed, nil
 }
